@@ -1,0 +1,11 @@
+fastapi[standard]
+uvicorn[standard]
+pydantic
+sqlalchemy
+psycopg2-binary
+langgraph
+langchain-core
+langchain-openai
+psycopg[binary]
+psycopg-pool
+langgraph-checkpoint-postgres

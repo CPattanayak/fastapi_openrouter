@@ -1,0 +1,19 @@
+[project]
+name = "fastapi-openrouter"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "fastapi>=0.138.1",
+    "langchain-core>=1.4.8",
+    "langchain-openai>=1.3.3",
+    "langgraph>=1.2.6",
+    "langgraph-checkpoint-postgres>=3.1.0",
+    "psycopg[binary]>=3.3.4",
+    "psycopg2-binary>=2.9.12",
+    "pydentic>=0.0.1.dev3",
+    "sqlalchemy>=2.0.51",
+    "uvicorn>=0.49.0",
+    "psycopg-pool>=3.3.1",
+]
