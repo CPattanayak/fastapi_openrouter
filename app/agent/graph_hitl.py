@@ -21,7 +21,7 @@ from langgraph.prebuilt import ToolNode
 from app.agent.tools import TOOLS
 from app.agent.human_loop import attach_human_in_the_loop, make_run_and_resume
 
-DEFAULT_MODEL = "qwen/qwen-2.5-7b-instruct"
+DEFAULT_MODEL = "openrouter/auto"
 
 SYSTEM_PROMPT = """You are a tool-calling assistant for a user-record system.
 You MUST respond by calling exactly one of the available tools:
