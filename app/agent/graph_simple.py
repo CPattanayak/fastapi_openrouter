@@ -12,7 +12,7 @@ from langgraph.prebuilt import ToolNode, tools_condition
 
 from app.agent.tools import TOOLS
 
-DEFAULT_MODEL = "qwen/qwen-2.5-7b-instruct"  # cheap + reliable tool-calling on OpenRouter
+DEFAULT_MODEL = "openrouter/auto"  # cheap + reliable tool-calling on OpenRouter
 
 SYSTEM_PROMPT = """You are a tool-calling assistant for a user-record system.
 You MUST respond by calling exactly one of the available tools:

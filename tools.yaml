@@ -1,0 +1,145 @@
+# MCP Toolbox for Databases configuration (flat format, required for v0.27+)
+# https://github.com/googleapis/mcp-toolbox
+#
+# Run: ./toolbox --tools-file tools.yaml
+# Or via Docker Compose: the toolbox service handles this automatically.
+#
+# Sensitive values are read from environment variables at startup -- do NOT
+# hardcode credentials here. Supply the following env vars:
+#   DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASS
+# (see .env.example and docker-compose.yml)
+
+# ---------------------------------------------------------------------------
+# Source: Postgres connection
+# ---------------------------------------------------------------------------
+kind: sources
+name: user-db
+type: postgres
+host: ${DB_HOST}
+port: ${DB_PORT}
+database: ${DB_NAME}
+user: ${DB_USER}
+password: ${DB_PASS}
+
+---
+# ---------------------------------------------------------------------------
+# Tool: create_user
+# ---------------------------------------------------------------------------
+kind: tools
+name: create_user
+type: postgres-sql
+source: user-db
+description: >
+  Create a new user record. Use when the prompt says add/create/register/insert a user.
+  Provide whichever of name, address, email, phone are mentioned.
+parameters:
+  - name: name
+    type: string
+    description: User's full name.
+  - name: address
+    type: string
+    description: User's address.
+  - name: email
+    type: string
+    description: User's email address (must be unique).
+  - name: phone
+    type: string
+    description: User's phone number.
+statement: |
+  INSERT INTO users (name, address, email, phone, created_at, updated_at)
+  VALUES ($1, $2, $3, $4, NOW(), NOW())
+  ON CONFLICT (email) DO NOTHING
+  RETURNING id, name, address, email, phone;
+
+---
+# ---------------------------------------------------------------------------
+# Tool: search_user
+# ---------------------------------------------------------------------------
+kind: tools
+name: search_user
+type: postgres-sql
+source: user-db
+description: >
+  Search/find/look up/show users. Use when the prompt says search/find/get/list users.
+  Pass any combination of name/address/email/phone as filters.
+  Pass empty string ("") to skip a filter field -- it will match all rows for that field.
+  Uses partial case-insensitive (ILIKE) matching so partial values work too.
+parameters:
+  - name: name
+    type: string
+    description: Filter by name (partial match). Pass empty string "" to skip.
+  - name: address
+    type: string
+    description: Filter by address (partial match). Pass empty string "" to skip.
+  - name: email
+    type: string
+    description: Filter by email (partial match). Pass empty string "" to skip.
+  - name: phone
+    type: string
+    description: Filter by phone (partial match). Pass empty string "" to skip.
+statement: |
+  SELECT id, name, address, email, phone
+  FROM users
+  WHERE ($1 = '' OR name    ILIKE '%' || $1 || '%')
+    AND ($2 = '' OR address ILIKE '%' || $2 || '%')
+    AND ($3 = '' OR email   ILIKE '%' || $3 || '%')
+    AND ($4 = '' OR phone   ILIKE '%' || $4 || '%')
+  ORDER BY id;
+
+---
+# ---------------------------------------------------------------------------
+# Tool: update_user
+# ---------------------------------------------------------------------------
+kind: tools
+name: update_user
+type: postgres-sql
+source: user-db
+description: >
+  Update/change/modify/edit a user's field(s). Use when the prompt says update/change a user.
+  The lookup_* parameters identify which user(s) to target (pass empty string "" to skip).
+  The new_* parameters are the values to change to (pass empty string "" to keep existing value).
+  At least one lookup field must be non-empty to identify the target row(s).
+parameters:
+  - name: lookup_email
+    type: string
+    description: Identify target user(s) by email. Pass empty string "" to skip.
+  - name: lookup_name
+    type: string
+    description: Identify target user(s) by name. Pass empty string "" to skip.
+  - name: lookup_phone
+    type: string
+    description: Identify target user(s) by phone. Pass empty string "" to skip.
+  - name: new_name
+    type: string
+    description: New name to set. Pass empty string "" to keep existing.
+  - name: new_address
+    type: string
+    description: New address to set. Pass empty string "" to keep existing.
+  - name: new_email
+    type: string
+    description: New email to set. Pass empty string "" to keep existing.
+  - name: new_phone
+    type: string
+    description: New phone to set. Pass empty string "" to keep existing.
+statement: |
+  UPDATE users SET
+    name    = CASE WHEN $4 = '' THEN name    ELSE $4 END,
+    address = CASE WHEN $5 = '' THEN address ELSE $5 END,
+    email   = CASE WHEN $6 = '' THEN email   ELSE $6 END,
+    phone   = CASE WHEN $7 = '' THEN phone   ELSE $7 END,
+    updated_at = NOW()
+  WHERE ($1 = '' OR email ILIKE '%' || $1 || '%')
+    AND ($2 = '' OR name  ILIKE '%' || $2 || '%')
+    AND ($3 = '' OR phone ILIKE '%' || $3 || '%')
+  RETURNING id, name, address, email, phone;
+
+---
+# ---------------------------------------------------------------------------
+# Toolset: groups the 3 tools -- loaded by ToolboxClient.load_toolset("user-tools")
+# ---------------------------------------------------------------------------
+kind: toolsets
+name: user-tools
+tools:
+  - create_user
+  - search_user
+  - update_user

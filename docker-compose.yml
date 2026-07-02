@@ -1,0 +1,78 @@
+# version: "3.9"
+
+# Three services:
+#   postgres    - the database (or replace with your managed Postgres URL)
+#   toolbox     - MCP Toolbox for Databases sidecar (tools.yaml -> port 5000)
+#   api         - FastAPI app (talks to both postgres and toolbox)
+#
+# Usage:
+#   cp .env.example .env    # fill in OPENROUTER_API_KEY at minimum
+#   docker compose up --build
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER:-agentic}
+      POSTGRES_PASSWORD: ${DB_PASS:-agentic}
+      POSTGRES_DB: ${DB_NAME:-agentic}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-agentic}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  toolbox:
+    build:
+      context: .
+      dockerfile: toolbox.Dockerfile
+      # If you change tools.yaml, force a clean rebuild to bust the layer cache:
+      #   docker compose build --no-cache toolbox && docker compose up
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: ${DB_PORT:-5432}
+      DB_NAME: ${DB_NAME:-agentic}
+      DB_USER: ${DB_USER:-agentic}
+      DB_PASS: ${DB_PASS:-agentic}
+    ports:
+      - "5000:5000"          # expose for local testing / IDE MCP client
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:5000/api/toolset/user-tools || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # api:
+  #   build:
+  #     context: .
+  #     dockerfile: Dockerfile
+  #   restart: unless-stopped
+  #   depends_on:
+  #     postgres:
+  #       condition: service_healthy
+  #     toolbox:
+  #       condition: service_healthy
+  #   ports:
+  #     - "8000:8000"
+  #   environment:
+  #     # SQLAlchemy + Postgres checkpointer (psycopg2 / psycopg)
+  #     DATABASE_URL: postgresql://${DB_USER:-agentic}:${DB_PASS:-agentic}@postgres:5432/${DB_NAME:-agentic}
+  #     # MCP Toolbox sidecar URL
+  #     TOOLBOX_URL: http://toolbox:5000
+  #     # OpenRouter
+  #     OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
+  #     OPENROUTER_MODEL: ${OPENROUTER_MODEL:-qwen/qwen-2.5-7b-instruct}
+  #   # env_file:
+  #   #   - .env
+
+volumes:
+  pgdata:
