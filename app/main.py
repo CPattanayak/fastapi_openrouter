@@ -85,10 +85,22 @@ app = FastAPI(
         "Dynamic SQLAlchemy CRUD over Postgres, plus three agent endpoints:\n"
         "- /agent: plain tool-calling (SQLAlchemy)\n"
         "- /agent-hitl: human-in-the-loop confirmation (SQLAlchemy + Postgres checkpoints)\n"
-        "- /agent-mcp: tool-calling via MCP Toolbox for Databases (SQL in tools.yaml)"
+        "- /agent-mcp: tool-calling via MCP Toolbox for Databases (SQL in tools.yaml)\n\n"
+        "**Auth**: click the 🔒 Authorize button, log in with Keycloak "
+        "(testuser / testpass), and Swagger will attach the Bearer token to every request."
     ),
     version="3.0.0",
     lifespan=lifespan,
+    # Swagger OAuth2 config -- tells the Authorize button which Keycloak
+    # client to use and to use PKCE (safe for public clients, no client secret).
+    swagger_ui_oauth2_redirect_url="/docs/oauth2-redirect",
+    swagger_ui_init_oauth={
+        "clientId": os.environ.get("KEYCLOAK_CLIENT_ID", "agentic-swagger"),
+        "realm": os.environ.get("KEYCLOAK_REALM", "agentic"),
+        "appName": "Agentic System",
+        "scopes": "openid profile email",
+        "usePkceWithAuthorizationCodeGrant": True,
+    },
 )
 
 app.include_router(users.router)

@@ -1,11 +1,12 @@
 """User CRUD endpoints: dynamic SQLAlchemy create/search/update over Postgres."""
 from typing import Optional
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 from app.db.session import get_session
 from app.db import crud
+from app.auth import get_current_user
 
 router = APIRouter(tags=["users"])
 
@@ -27,7 +28,7 @@ class UpdateUserRequest(BaseModel):
 
 
 @router.post("/create")
-def create_user(payload: CreateUserRequest):
+def create_user(payload: CreateUserRequest, _=Depends(get_current_user)):
     db = get_session()
     try:
         user = crud.create_user(db, **payload.model_dump())
@@ -40,7 +41,7 @@ def create_user(payload: CreateUserRequest):
 
 @router.get("/search")
 def search_users(name: str = None, address: str = None, email: str = None,
-                  phone: str = None, id: int = None):
+                  phone: str = None, id: int = None, _=Depends(get_current_user)):
     db = get_session()
     try:
         filters = {k: v for k, v in dict(name=name, address=address, email=email, phone=phone, id=id).items()
@@ -52,7 +53,7 @@ def search_users(name: str = None, address: str = None, email: str = None,
 
 
 @router.put("/update")
-def update_user(payload: UpdateUserRequest):
+def update_user(payload: UpdateUserRequest, _=Depends(get_current_user)):
     db = get_session()
     try:
         count = crud.update_user(db, payload.lookup, payload.data)

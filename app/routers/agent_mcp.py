@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 from app.dependencies import get_mcp_graph
+from app.auth import get_current_user
 
 router = APIRouter(prefix="/agent-mcp", tags=["agent-mcp"])
 
@@ -23,7 +24,7 @@ class McpAgentResponse(BaseModel):
 
 
 @router.post("", response_model=McpAgentResponse)
-def agent_mcp_endpoint(payload: McpAgentRequest, graph=Depends(get_mcp_graph)):
+def agent_mcp_endpoint(payload: McpAgentRequest, graph=Depends(get_mcp_graph), _=Depends(get_current_user)):
     """
     Same routing as POST /agent, but tools come from the MCP Toolbox sidecar
     (tools.yaml) instead of hand-coded SQLAlchemy.
