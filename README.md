@@ -1,13 +1,21 @@
-# User Agentic System -- OpenRouter + LangGraph + Plain FastAPI
+# User Agentic System — OpenRouter + LangGraph + FastAPI + Keycloak
 
 A standalone (no Modal) FastAPI app, organized as multiple routers/modules:
-dynamic SQLAlchemy CRUD over Postgres, plus **two separate agent endpoints**
-backed by OpenRouter -- one plain tool-calling, one human-in-the-loop.
+dynamic SQLAlchemy CRUD over Postgres, plus **three separate agent endpoints**
+backed by OpenRouter — plain tool-calling, human-in-the-loop, and MCP Toolbox.
+All endpoints are protected by **Keycloak JWT authorization**; Swagger's
+Authorize button handles the full OAuth2 PKCE flow so you can test without
+writing a single line of auth client code.
 
 ## Layout
+
 ```
 app/
-  main.py             FastAPI app: builds both graphs at startup, includes routers
+  main.py             FastAPI app: builds all graphs at startup, includes routers,
+                       configures Swagger OAuth2 init for Keycloak
+  auth.py             JWT validation dependency — validates Bearer tokens against
+                       Keycloak's JWKS endpoint; exposes OAuth2AuthorizationCodeBearer
+                       for Swagger's Authorize button
   dependencies.py     Request -> app.state graph getters (used by Depends())
   db/
     models.py         SQLAlchemy User model
@@ -16,192 +24,211 @@ app/
   agent/
     tools.py          LangChain @tool defs: create_user / search_user / update_user
     graph_simple.py   Module 1: agent -> tools_condition -> ToolNode -> END
-                       (plain tool-calling, executes immediately, no persistence)
-    graph_hitl.py      Module 2: agent -> {human_review, tools, END}
-                       human_review -> {tools, END}
-                       Postgres-checkpointed; interrupt() pauses mutating
-                       tool calls (create_user/update_user) for approval.
-                       search_user (read-only) skips straight through.
-    human_loop.py      Shared interrupt()/routing/run+resume helpers for graph_hitl.py
-    checkpointer.py    Postgres-backed LangGraph checkpointer (psycopg v3)
+    graph_hitl.py     Module 2: agent -> {human_review, tools, END}
+                       Postgres-checkpointed; interrupt() pauses mutating tool calls
+    graph_mcp.py      Module 3: same shape as Module 1, tools from MCP Toolbox
+    human_loop.py     Shared interrupt()/routing/run+resume helpers for graph_hitl.py
+    checkpointer.py   Postgres-backed LangGraph checkpointer (psycopg v3 pool)
   routers/
-    users.py           POST /create, GET /search, PUT /update
-    agent_simple.py     POST /agent             (module 1: no confirmation)
-    agent_hitl.py        POST /agent-hitl        (module 2: human-in-the-loop)
-                         POST /agent-hitl/resume
+    users.py          POST /create, GET /search, PUT /update
+    agent_simple.py   POST /agent             (Module 1: no confirmation)
+    agent_hitl.py     POST /agent-hitl        (Module 2: human-in-the-loop)
+                      POST /agent-hitl/resume
+    agent_mcp.py      POST /agent-mcp         (Module 3: MCP Toolbox tools)
+keycloak/
+  realm-export.json   Auto-imported by Keycloak on first start:
+                       realm "agentic", public client "agentic-swagger",
+                       test user testuser/testpass
 Dockerfile
+toolbox.Dockerfile    MCP Toolbox sidecar (downloads binary, runs tools.yaml)
+entrypoint.sh         envsubst resolves DB_* vars before toolbox reads tools.yaml
+docker-compose.yml    postgres + toolbox + keycloak + api
+tools.yaml            MCP Toolbox SQL tool definitions (flat kind: format, v0.27+)
 .do/app.yaml          DigitalOcean App Platform spec
 requirements.txt
 .env.example
 ```
 
+## Authentication — Keycloak JWT
+
+Every endpoint (except `GET /health`) requires a valid Keycloak Bearer token
+in the `Authorization: Bearer <token>` header.
+
+### How it works
+
+```
+Browser / Client
+      │
+      │  1. GET /docs  →  Swagger UI loads
+      │  2. Click 🔒 Authorize
+      │  3. Redirect to Keycloak login (http://localhost:8080/realms/agentic/...)
+      │  4. Login: testuser / testpass
+      │  5. Keycloak issues JWT (RS256-signed)
+      │  6. Swagger stores token, injects it into every request
+      │
+      ▼
+FastAPI  app/auth.py
+      │  get_current_user(token=Depends(oauth2_scheme))
+      │     fetches JWKS from Keycloak (cached, with key-rotation retry)
+      │     validates RS256 signature + expiry
+      │     returns decoded payload (sub, email, realm_access, ...)
+      │
+      ▼  (on success)
+   Router handler runs normally
+```
+
+### Why two Keycloak URLs
+
+`app/auth.py` uses two environment variables:
+
+| Variable | Default | Used for |
+|---|---|---|
+| `KEYCLOAK_INTERNAL_URL` | `http://keycloak:8080` | JWKS fetch inside Docker (container-to-container) |
+| `KEYCLOAK_EXTERNAL_URL` | `http://localhost:8080` | Swagger Authorize button URLs (browser-facing) |
+
+Inside Docker, containers reach each other by service name (`keycloak`).
+Browsers have no idea what `keycloak` means — they need `localhost:8080`.
+In production with a real domain both would be the same URL.
+
+### Default test credentials
+
+| Field | Value |
+|---|---|
+| Keycloak admin UI | http://localhost:8080 — `admin` / `admin` |
+| API test user | `testuser` / `testpass` |
+| Realm | `agentic` |
+| Swagger client | `agentic-swagger` (public, PKCE) |
+
 ## Endpoints
+
+All endpoints except `/health` return `401 Unauthorized` without a valid Bearer token.
 
 ### CRUD (`app/routers/users.py`)
 - `POST /create` `{"name": "...", "address": "...", "email": "...", "phone": "..."}`
-- `GET /search?name=...&phone=...` -- any subset of `id,name,address,email,phone`
+- `GET /search?name=...&phone=...` — any subset of `id, name, address, email, phone`
 - `PUT /update` `{"lookup": {"email": "x@y.com"}, "data": {"phone": "999..."}}`
 
-### Module 1 -- plain tool-calling (`app/routers/agent_simple.py`)
+### Module 1 — plain tool-calling (`app/routers/agent_simple.py`)
 - `POST /agent` `{"prompt": "add user chandan, email chandan@x.com, phone 9876543210"}`
-  -- the LLM picks one of `create_user`/`search_user`/`update_user` via real
-  OpenAI-style tool-calling and it runs **immediately**, no confirmation step.
+  The LLM picks one of `create_user`/`search_user`/`update_user` via real OpenAI-style
+  tool-calling and runs it **immediately**, no confirmation step.
 
-### Module 2 -- human-in-the-loop (`app/routers/agent_hitl.py`)
+### Module 2 — human-in-the-loop (`app/routers/agent_hitl.py`)
 - `POST /agent-hitl` `{"prompt": "add user chandan, email chandan@x.com, phone 9876543210"}`
-  -- if the model picks a **mutating** tool (`create_user`/`update_user`), execution
-  *pauses* via LangGraph's `interrupt()` and the response looks like:
+  If the model picks a **mutating** tool (`create_user`/`update_user`), execution
+  pauses via LangGraph's `interrupt()`:
   ```json
   {"result": {"status": "needs_confirmation", "thread_id": "1a2b...",
               "tool": "create_user", "arguments": {"name": "chandan", ...},
               "question": "Confirm running 'create_user' with {...}?"}}
   ```
-  Read-only `search_user` calls skip confirmation and return
-  `{"result": {"status": "done", ...}}` directly.
+  `search_user` (read-only) skips confirmation and returns `status: "done"` directly.
 - `POST /agent-hitl/resume` `{"thread_id": "1a2b...", "approved": true}`
-  -- resumes the paused graph from Postgres-persisted state and actually runs
-  (or, if `approved: false`, skips) the tool call:
-  ```json
-  {"result": {"status": "done", "thread_id": "1a2b...", "tool_used": "create_user",
-              "arguments": {...}, "output": {"id": 12, "name": "chandan", ...}}}
-  ```
-  `thread_id` is auto-generated (uuid4) by `/agent-hitl` if you don't supply
-  one, and since state lives in Postgres (not process memory), the pause
-  survives restarts/redeploys and can be resumed by any app instance.
+  Resumes from Postgres-persisted state and executes (or skips) the tool call.
+  `thread_id` is auto-generated (uuid4) if not supplied; pause survives restarts.
 
-### Module 3 -- MCP Toolbox (`/agent-mcp`, `app/agent/graph_mcp.py`)
+### Module 3 — MCP Toolbox (`app/routers/agent_mcp.py`)
 - `POST /agent-mcp` `{"prompt": "add user chandan, email chandan@x.com, phone 9876543210"}`
-  -- same natural-language routing as `/agent`, but the tools come from the
-  **MCP Toolbox for Databases** sidecar (`tools.yaml`) instead of hand-coded SQLAlchemy.
-  The SQL for each operation lives in `tools.yaml`; MCP Toolbox handles connection
-  pooling, parameterisation, and OpenTelemetry observability. `/health` reports
-  `"mcp_toolbox": "connected"` when the sidecar is reachable.
+  Same routing as `/agent` but tools come from the **MCP Toolbox for Databases**
+  sidecar (`tools.yaml`). SQL lives in `tools.yaml`; MCP Toolbox handles connection
+  pooling and OpenTelemetry observability.
 
-Interactive API docs are auto-generated by FastAPI at `/docs`.
+### Meta
+- `GET /health` — returns `{"status": "ok", "mcp_toolbox": "connected"|"unavailable"}` *(no auth required)*
+
+Interactive API docs at `/docs` — the 🔒 **Authorize** button handles the full Keycloak login flow.
 
 ## Architecture
 
-### Overall request flow -- all three agent modules
+### Overall request flow
 
 ```mermaid
 flowchart TB
-    Client["Client"]
+    Browser["Browser / Client"]
 
-    subgraph FastAPI["FastAPI app (app/main.py)"]
-        Users["/create  /search  /update\n(app/routers/users.py)"]
-        Simple["/agent\n(app/routers/agent_simple.py)"]
-        Hitl["/agent-hitl  /agent-hitl/resume\n(app/routers/agent_hitl.py)"]
-        McpR["/agent-mcp\n(app/routers/agent_mcp.py)"]
+    subgraph Auth["Keycloak (port 8080)"]
+        KC["realm: agentic\nclient: agentic-swagger\nJWKS endpoint"]
     end
 
-    OpenRouter["OpenRouter API\n(ChatOpenAI.bind_tools)"]
+    subgraph FastAPI["FastAPI app (port 8000)"]
+        AuthDep["app/auth.py\nget_current_user()\nvalidates JWT via JWKS"]
+        Users["/create  /search  /update"]
+        Simple["/agent"]
+        Hitl["/agent-hitl  /agent-hitl/resume"]
+        McpR["/agent-mcp"]
+    end
 
-    subgraph DirectTools["Module 1 & 2 tools\n(app/agent/tools.py)"]
-        PyTools["@tool-decorated Python functions\ncreate_user / search_user / update_user\n(SQLAlchemy parameterized SQL)"]
+    OpenRouter["OpenRouter API"]
+
+    subgraph PyTools["Module 1 & 2 tools (app/agent/tools.py)"]
+        T["create_user / search_user / update_user\n(SQLAlchemy parameterized SQL)"]
     end
 
     subgraph McpStack["Module 3 tools (MCP Toolbox)"]
-        ToolboxClient["ToolboxClient\n(toolbox-langchain SDK)\nloads tools at startup"]
-        ToolboxServer["MCP Toolbox binary\n(tools.yaml  port 5000)\ncreate_user / search_user / update_user"]
+        TB["MCP Toolbox binary\n(tools.yaml  port 5000)"]
     end
 
     DB[("Postgres\nusers table")]
-    CkptDB[("Postgres\ncheckpoints tables\n(HITL only)")]
+    CkptDB[("Postgres\ncheckpoints\n(HITL only)")]
 
-    Client --> Users
-    Client --> Simple
-    Client --> Hitl
-    Client --> McpR
+    Browser -->|"1. login"| KC
+    KC -->|"2. JWT"| Browser
+    Browser -->|"3. Bearer token"| AuthDep
+    AuthDep -->|"4. validates via JWKS"| KC
+    AuthDep --> Users & Simple & Hitl & McpR
 
-    Users --> PyTools
-    Simple --> OpenRouter
-    Hitl --> OpenRouter
-    McpR --> OpenRouter
-
-    OpenRouter -.tool call.-> Simple --> PyTools
-    OpenRouter -.tool call.-> Hitl --> PyTools
-    OpenRouter -.tool call.-> McpR --> ToolboxClient --> ToolboxServer
-
-    PyTools --> DB
-    ToolboxServer --> DB
+    Users --> T --> DB
+    Simple & Hitl --> OpenRouter -.tool call.-> T
+    McpR --> OpenRouter -.tool call.-> TB --> DB
     Hitl <-.persist/resume.-> CkptDB
 ```
 
-### Module 1 -- plain tool-calling (`/agent`, `app/agent/graph_simple.py`)
-No confirmation step -- any tool the model picks runs immediately against
-SQLAlchemy hand-coded `@tool` functions.
+### Module 1 — plain tool-calling (`/agent`)
 
 ```mermaid
 flowchart LR
-    Start(["POST /agent\n{prompt}"]) --> Agent["agent node\nChatOpenAI.bind_tools(...)\npicks ONE tool + args"]
-    Agent -->|"tool_calls present"| ToolsCond{"tools_condition"}
-    Agent -->|"no tool_calls"| End1(["END\nreturn model reply"])
-    ToolsCond -->|"has tool_calls"| ToolNode["tools node (ToolNode)\n@tool Python functions\n-> parameterized SQLAlchemy"]
-    ToolsCond -->|"none"| End1
+    Start(["POST /agent\n{prompt}"]) --> Auth["auth.py\nvalidate JWT"]
+    Auth --> Agent["agent node\nChatOpenAI.bind_tools\npicks ONE tool + args"]
+    Agent -->|"tool_calls"| ToolNode["ToolNode\n@tool SQLAlchemy functions"]
+    Agent -->|"no tool_calls"| End1(["END"])
     ToolNode --> End2(["END\ntool_used, arguments, output"])
 ```
 
-### Module 2 -- human-in-the-loop (`/agent-hitl`, `app/agent/graph_hitl.py`)
-`create_user`/`update_user` pause for explicit approval via `interrupt()`
-before the tool ever touches the database; `search_user` (read-only) skips
-straight through. Graph state is checkpointed in Postgres, so the pause
-survives restarts and can be resumed from any process via `thread_id`.
+### Module 2 — human-in-the-loop (`/agent-hitl`)
 
 ```mermaid
 flowchart TB
-    Start(["POST /agent-hitl\n{prompt, thread_id?}"]) --> Agent["agent node\nChatOpenAI.bind_tools(...)\npicks ONE tool + args"]
-    Agent --> RouteAgent{"route_after_agent"}
-    RouteAgent -->|"no tool_calls"| End1(["END\nstatus: done"])
-    RouteAgent -->|"search_user\n(read-only)"| ToolNode["tools node (ToolNode)"]
-    RouteAgent -->|"create_user / update_user\n(mutating)"| Review["human_review node\ninterrupt({tool, arguments, question})"]
+    Start(["POST /agent-hitl\n{prompt, thread_id?}"]) --> Auth["auth.py\nvalidate JWT"]
+    Auth --> Agent["agent node\npicks ONE tool + args"]
+    Agent --> Route{"route_after_agent"}
+    Route -->|"search_user"| ToolNode["ToolNode"]
+    Route -->|"create_user\nupdate_user"| Review["human_review\ninterrupt()"]
+    Route -->|"no tool_calls"| End1(["END: done"])
 
-    Review -.."graph PAUSES here\nstate persisted to Postgres\n(checkpoints tables)".-> Pause(["response:\nstatus: needs_confirmation\nthread_id, tool, arguments, question"])
+    Review -.->|"PAUSES — state saved\nto Postgres checkpoints"| Pause(["needs_confirmation\nthread_id, tool, arguments"])
+    Pause -.->|"POST /agent-hitl/resume\n{thread_id, approved}"| Review
 
-    Pause -.->|"client calls"| Resume(["POST /agent-hitl/resume\n{thread_id, approved}"])
-    Resume -->|"loads persisted state\nCommand(resume={approved})"| Review
-    Review --> RouteReview{"route_after_review"}
-    RouteReview -->|"approved"| ToolNode
-    RouteReview -->|"rejected"| End2(["END\nstatus: done\n(no DB write, AIMessage explains)"])
-    ToolNode --> End3(["END\nstatus: done\ntool_used, arguments, output"])
+    Review -->|"approved"| ToolNode --> End2(["END: done"])
+    Review -->|"rejected"| End3(["END: done\n(no DB write)"])
 ```
 
-### Module 3 -- MCP Toolbox (`/agent-mcp`, `app/agent/graph_mcp.py`)
-Tools are loaded at startup from the MCP Toolbox sidecar (`tools.yaml`) via
-`ToolboxClient`. The SQL lives in `tools.yaml`; MCP Toolbox handles connection
-pooling, authentication, and OpenTelemetry observability. The LangGraph graph
-shape is identical to Module 1 -- only the source of tools is different.
+### Module 3 — MCP Toolbox (`/agent-mcp`)
 
 ```mermaid
-flowchart TB
-    Start(["POST /agent-mcp\n{prompt}"])
-
-    subgraph Startup["App startup (lifespan)"]
-        direction LR
-        TBC["ToolboxClient\ntoolbox_client.py"]
-        TB["MCP Toolbox binary\n(tools.yaml  port 5000)"]
-        TBC -->|"load_toolset('user-tools')\nasync HTTP"| TB
-    end
-
-    Tools["LangChain tool objects\n(create_user / search_user / update_user)\nheld in app.state.mcp_graph"]
-
-    Startup -->|"tools stored once\nper container"| Tools
-
-    Start --> Agent["agent node\nChatOpenAI.bind_tools(mcp_tools)\npicks ONE tool + args"]
-    Agent -->|"tool_calls present"| ToolsCond{"tools_condition"}
-    Agent -->|"no tool_calls"| End1(["END\nreturn model reply"])
-    ToolsCond -->|"has tool_calls"| ToolNode["tools node (ToolNode)\ninvokes MCP Toolbox tool\nHTTP -> toolbox server -> Postgres"]
-    ToolsCond -->|"none"| End1
+flowchart LR
+    Start(["POST /agent-mcp\n{prompt}"]) --> Auth["auth.py\nvalidate JWT"]
+    Auth --> Agent["agent node\nbind_tools(mcp_tools)"]
+    Agent -->|"tool_calls"| ToolNode["ToolNode\nHTTP → toolbox:5000 → Postgres"]
+    Agent -->|"no tool_calls"| End1(["END"])
     ToolNode --> End2(["END\ntool_used, arguments, output"])
-
-    Tools -.->|"bound into"| Agent
-    Tools -.->|"executed by"| ToolNode
 ```
 
-### How the three modules compare
+### Module comparison
 
 | | `/agent` | `/agent-hitl` | `/agent-mcp` |
 |---|---|---|---|
-| **Tools source** | `app/agent/tools.py` SQLAlchemy | same | `tools.yaml` via MCP Toolbox |
+| **Auth** | ✓ Keycloak JWT | ✓ Keycloak JWT | ✓ Keycloak JWT |
+| **Tools source** | `app/agent/tools.py` SQLAlchemy | same | `tools.yaml` MCP Toolbox |
 | **SQL lives in** | Python | Python | `tools.yaml` |
 | **Connection pool** | SQLAlchemy | SQLAlchemy | MCP Toolbox |
 | **Human confirmation** | ✗ | ✓ `interrupt()` | ✗ |
@@ -209,87 +236,109 @@ flowchart TB
 | **Thread ID** | ✗ | ✓ auto uuid4 | ✗ |
 | **Observability** | manual | manual | built-in OpenTelemetry |
 
-## Run locally
+## Quick start
+
+### With Docker Compose (recommended)
 
 ```bash
-cp .env.example .env   # fill in real values
+cp .env.example .env
+# Edit .env: set OPENROUTER_API_KEY at minimum
 
-# Start MCP Toolbox sidecar (download binary first -- see README)
-./toolbox --tools-file tools.yaml
-
-# Then start the FastAPI app
-pip install -r requirements.txt
-export $(cat .env | xargs)
-uvicorn app.main:app --reload
-```
-
-Or run everything together with Docker Compose (Postgres + Toolbox + API):
-```bash
 docker compose up --build
 ```
 
+Services that start:
+- `postgres` on port 5432
+- `keycloak` on port 8080 (first start imports `keycloak/realm-export.json`)
+- `toolbox` on port 5000
+- `api` on port 8000
 
+Then open http://localhost:8000/docs, click 🔒 **Authorize**, log in as
+`testuser` / `testpass`, and all endpoints are ready to test.
 
-## Run with Docker
+### Locally (without Docker)
+
 ```bash
-docker build -t user-agentic-system .
-docker run -p 8000:8000 --env-file .env user-agentic-system
+cp .env.example .env
+pip install -r requirements.txt
+export $(cat .env | xargs)
+
+# Start MCP Toolbox binary separately:
+./toolbox --tools-file tools.yaml
+
+uvicorn app.main:app --reload
+```
+
+Keycloak must be running and reachable at `KEYCLOAK_INTERNAL_URL` for JWT
+validation to work. For local dev without Keycloak, temporarily remove
+`Depends(get_current_user)` from the routers.
+
+## Environment variables
+
+```bash
+# Postgres
+DATABASE_URL=postgresql://agentic:agentic@localhost:5432/agentic
+DB_HOST=localhost
+DB_PORT=5432
+DB_NAME=agentic
+DB_USER=agentic
+DB_PASS=agentic
+
+# MCP Toolbox
+TOOLBOX_URL=http://localhost:5000
+
+# OpenRouter
+OPENROUTER_API_KEY=sk-or-xxxxxxxxxxxxxxxx
+OPENROUTER_MODEL=qwen/qwen-2.5-7b-instruct
+
+# Keycloak
+KEYCLOAK_ADMIN=admin
+KEYCLOAK_ADMIN_PASSWORD=admin
+KEYCLOAK_REALM=agentic
+KEYCLOAK_CLIENT_ID=agentic-swagger
+KEYCLOAK_EXTERNAL_URL=http://localhost:8080   # browser-facing (Swagger Authorize button)
+# KEYCLOAK_INTERNAL_URL is set automatically to http://keycloak:8080 inside Docker
 ```
 
 ## Deploy to DigitalOcean
 
-### Option A: App Platform (managed, easiest)
-1. Push this folder to a GitHub/GitLab repo.
-2. Edit `.do/app.yaml`: set `github.repo` to your repo, and either fill in
-   `DATABASE_URL`/`OPENROUTER_API_KEY` directly or set them as encrypted
-   secrets in the App Platform dashboard after creation (recommended --
-   don't commit real secrets to the spec file).
-3. Either use a DigitalOcean Managed Postgres database (the spec includes a
-   small dev database under `databases:` -- swap to a production plan for
-   real use) or point `DATABASE_URL` at any Postgres you already have. Note
-   both the SQLAlchemy layer and the HITL checkpointer connect to this same
-   `DATABASE_URL` -- they create separate tables (`users` vs.
-   `checkpoints`/`checkpoint_blobs`/`checkpoint_writes`), no conflict.
+### Option A: App Platform
+
+1. Push this repo to GitHub/GitLab.
+2. Edit `.do/app.yaml`: set `github.repo` to your repo.
+3. Set `DATABASE_URL`, `OPENROUTER_API_KEY`, and Keycloak vars as encrypted
+   secrets in the App Platform dashboard (Settings → App-Level Environment Variables).
 4. Deploy:
    ```bash
    doctl apps create --spec .do/app.yaml
    ```
-   App Platform builds the `Dockerfile`, injects `$PORT`, and runs
-   `uvicorn app.main:app --host 0.0.0.0 --port $PORT` automatically (see
-   the `CMD` in the Dockerfile).
-5. Set the real secret values for `DATABASE_URL` / `OPENROUTER_API_KEY` in
-   the App Platform dashboard (Settings -> App-Level Environment Variables)
-   if you didn't want them in the spec file.
 
-### Option B: Droplet (manual, full control)
-1. Create a Droplet with Docker pre-installed (DigitalOcean's "Docker on
-   Ubuntu" marketplace image), or any Ubuntu droplet + `apt install docker.io`.
-2. Provision Postgres -- either a DigitalOcean Managed Database, or run
-   Postgres as another container/`docker-compose` service on the same Droplet.
-3. Copy this project to the Droplet (`scp`/`git clone`), then:
-   ```bash
-   docker build -t user-agentic-system .
-   docker run -d -p 80:8000 \
-     -e DATABASE_URL="postgresql://user:pass@host:5432/dbname" \
-     -e OPENROUTER_API_KEY="sk-or-..." \
-     -e OPENROUTER_MODEL="qwen/qwen-2.5-7b-instruct" \
-     --restart unless-stopped \
-     user-agentic-system
-   ```
-4. (Recommended) put Caddy/nginx in front for TLS, or use DigitalOcean's
-   Load Balancer with a managed certificate.
+For production Keycloak, deploy it separately (e.g. on a dedicated Droplet or
+a managed identity service), set `KEYCLOAK_EXTERNAL_URL` to its public HTTPS
+URL, and update the `agentic-swagger` client's redirect URIs to match your
+deployed API domain.
+
+### Option B: Droplet
+
+```bash
+docker compose up --build -d
+```
+
+Add Caddy or nginx in front for TLS. Update `KEYCLOAK_EXTERNAL_URL` and the
+Keycloak client's redirect URIs to your real domain before going to production.
 
 ## Notes
-- This is the no-fine-tuning variant: OpenRouter calls a hosted model, so
-  there's no local QLoRA training step here -- routing accuracy depends on
-  prompt engineering (`SYSTEM_PROMPT` in `app/agent/graph_simple.py` /
-  `graph_hitl.py`) and the chosen model's native tool-calling quality.
-  `qwen/qwen-2.5-7b-instruct` is a cheap default; swap `OPENROUTER_MODEL`
-  for a stronger model if routing accuracy matters more than cost.
-- All DB writes go through parameterized SQLAlchemy (`app/db/crud.py`) --
-  the LLM only ever decides *which* tool and arguments to use, never SQL.
-- Adding a third agent variant later is just: a new `app/agent/graph_*.py`,
-  a new `app/routers/*.py`, a `request.app.state.*` slot wired up in
-  `main.py`'s `lifespan`, and a getter in `dependencies.py` -- the existing
-  two modules don't need to change.
 
+- **Auth in production**: tighten `options={"verify_aud": False}` in `app/auth.py`
+  to `options={"verify_aud": True}` and set `audience=KEYCLOAK_CLIENT_ID` once
+  your Keycloak client is configured to include the audience claim.
+- **Key rotation**: `_fetch_jwks()` is cached per process. If Keycloak rotates
+  keys and a JWT has an unknown `kid`, the cache is cleared and retried once
+  automatically.
+- **Adding a new module**: new `app/agent/graph_*.py` + `app/routers/*.py` +
+  a slot in `main.py` lifespan + a getter in `dependencies.py`. Add
+  `Depends(get_current_user)` to any new endpoint to keep it protected.
+- **Tool routing accuracy**: `qwen/qwen-2.5-7b-instruct` is a cheap default.
+  Swap `OPENROUTER_MODEL` for a stronger model if routing accuracy matters more
+  than cost. All DB writes go through parameterized SQLAlchemy — the LLM only
+  decides *which* tool and arguments to use, never generates SQL.
