@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 from app.dependencies import get_simple_graph
+from app.auth import get_current_user
 
 router = APIRouter(tags=["agent"])
 
@@ -21,7 +22,7 @@ class AgentResponse(BaseModel):
 
 
 @router.post("/agent", response_model=AgentResponse)
-def agent_endpoint(payload: AgentRequest, graph=Depends(get_simple_graph)):
+def agent_endpoint(payload: AgentRequest, graph=Depends(get_simple_graph), _=Depends(get_current_user)):
     """
     Example payloads:
       {"prompt": "add user chandan, email chandan@x.com, phone 9876543210"}

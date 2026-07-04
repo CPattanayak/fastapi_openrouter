@@ -1,9 +1,10 @@
 # version: "3.9"
 
-# Three services:
-#   postgres    - the database (or replace with your managed Postgres URL)
+# Four services:
+#   postgres    - the database
 #   toolbox     - MCP Toolbox for Databases sidecar (tools.yaml -> port 5000)
-#   api         - FastAPI app (talks to both postgres and toolbox)
+#   keycloak    - Identity provider (realm agentic, port 8080)
+#   api         - FastAPI app
 #
 # Usage:
 #   cp .env.example .env    # fill in OPENROUTER_API_KEY at minimum
@@ -44,12 +45,33 @@ services:
       DB_USER: ${DB_USER:-agentic}
       DB_PASS: ${DB_PASS:-agentic}
     ports:
-      - "5000:5000"          # expose for local testing / IDE MCP client
+      - "5000:5000"
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:5000/api/toolset/user-tools || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 10
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:24.0
+    restart: unless-stopped
+    # start-dev: no TLS, suitable for local development.
+    # --import-realm: auto-imports keycloak/realm-export.json on first start.
+    command: start-dev --import-realm
+    environment:
+      KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN:-admin}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./keycloak/realm-export.json:/opt/keycloak/data/import/realm-export.json:ro
+      - kcdata:/opt/keycloak/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/realms/agentic || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 40s
 
   # api:
   #   build:
@@ -61,18 +83,24 @@ services:
   #       condition: service_healthy
   #     toolbox:
   #       condition: service_healthy
+  #     keycloak:
+  #       condition: service_healthy
   #   ports:
   #     - "8000:8000"
   #   environment:
-  #     # SQLAlchemy + Postgres checkpointer (psycopg2 / psycopg)
   #     DATABASE_URL: postgresql://${DB_USER:-agentic}:${DB_PASS:-agentic}@postgres:5432/${DB_NAME:-agentic}
-  #     # MCP Toolbox sidecar URL
   #     TOOLBOX_URL: http://toolbox:5000
-  #     # OpenRouter
   #     OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
   #     OPENROUTER_MODEL: ${OPENROUTER_MODEL:-qwen/qwen-2.5-7b-instruct}
-  #   # env_file:
-  #   #   - .env
+  #     # Container-to-container Keycloak URL (for JWKS validation inside api)
+  #     KEYCLOAK_INTERNAL_URL: http://keycloak:8080
+  #     # Browser-facing Keycloak URL (for Swagger Authorize button)
+  #     KEYCLOAK_EXTERNAL_URL: ${KEYCLOAK_EXTERNAL_URL:-http://localhost:8080}
+  #     KEYCLOAK_REALM: ${KEYCLOAK_REALM:-agentic}
+  #     KEYCLOAK_CLIENT_ID: ${KEYCLOAK_CLIENT_ID:-agentic-swagger}
+  #   env_file:
+  #     - .env
 
 volumes:
   pgdata:
+  kcdata:

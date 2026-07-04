@@ -10,3 +10,5 @@ psycopg[binary]
 psycopg-pool
 langgraph-checkpoint-postgres
 toolbox-langchain
+python-jose[cryptography]
+httpx

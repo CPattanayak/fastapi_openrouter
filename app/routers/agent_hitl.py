@@ -21,6 +21,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 from app.dependencies import get_hitl_graph
+from app.auth import get_current_user
 
 router = APIRouter(prefix="/agent-hitl", tags=["agent-hitl"])
 
@@ -40,12 +41,12 @@ class HitlAgentResponse(BaseModel):
 
 
 @router.post("", response_model=HitlAgentResponse)
-def start_or_continue(payload: HitlAgentRequest, graph=Depends(get_hitl_graph)):
+def start_or_continue(payload: HitlAgentRequest, graph=Depends(get_hitl_graph), _=Depends(get_current_user)):
     result = graph.run(payload.prompt, thread_id=payload.thread_id)
     return HitlAgentResponse(result=result)
 
 
 @router.post("/resume", response_model=HitlAgentResponse)
-def resume(payload: ResumeRequest, graph=Depends(get_hitl_graph)):
+def resume(payload: ResumeRequest, graph=Depends(get_hitl_graph), _=Depends(get_current_user)):
     result = graph.resume(payload.thread_id, payload.approved)
     return HitlAgentResponse(result=result)
